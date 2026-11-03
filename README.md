@@ -1,17 +1,29 @@
-# mobile_peripherals
+# 手机鼠标
 
-A new Flutter project.
+将 Android 手机作为标准蓝牙 HID 鼠标使用。在手机上单指拖动可移动电脑光标，单指轻触发送鼠标左键单击，双指轻触发送鼠标右键单击。
 
-## Getting Started
+## 系统要求
 
-This project is a starting point for a Flutter application.
+- 手机：Android 9（API 28）或更高版本，并支持 Bluetooth HID Device profile。
+- 电脑：首选 Windows 10/11；使用标准 HID Mouse 描述符，也兼容支持通用蓝牙 HID 鼠标的主机。
+- iOS 不向普通第三方应用开放系统级蓝牙 HID 设备角色，因此 App 在 iOS 上只显示能力说明。
 
-A few resources to get you started if this is your first Flutter project:
+## 使用
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+1. 打开手机蓝牙，启动 App 并点击“启动鼠标模式”。
+2. 允许“附近设备”权限和手机可被发现 120 秒。
+3. 根据 App 显示的手机蓝牙名称，在电脑的蓝牙设置中搜索并完成配对。
+4. 手机自动建立 HID 连接后进入全屏触控板；单指拖动控制光标，单指轻触发送左键单击，双指轻触发送右键单击。
+5. 点击右上角退出图标可收起全屏控制面板但保持连接，之后可从主界面重新进入，或主动断开连接。
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+控制期间请保持 App 在前台。切换到后台或停止鼠标模式时，App 会主动释放鼠标按键并注销 HID 服务。
+
+## 开发
+
+```powershell
+flutter analyze
+flutter test
+flutter build apk --debug
+```
+
+端到端蓝牙连接需要 Android 真机和一台蓝牙主机进行手工验收。
