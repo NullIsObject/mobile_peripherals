@@ -17,6 +17,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.provider.Settings
 import android.view.WindowManager
@@ -86,6 +87,8 @@ class BluetoothMousePlugin(
     private var hidDevice: BluetoothHidDevice? = null
     private var connectedDevice: BluetoothDevice? = null
     private var activeHost: BluetoothDevice? = null
+
+    @Volatile
     private var protocolMode = BluetoothHidDevice.PROTOCOL_REPORT_MODE.toInt()
     private var currentConnectionState = BluetoothProfile.STATE_DISCONNECTED
     private var lastState = stateMap("idle")
@@ -97,6 +100,15 @@ class BluetoothMousePlugin(
     private var pendingStartAfterPermission = false
     private var receiverRegistered = false
     private var connectionAttemptId = 0L
+
+    // HID reports are written on a dedicated thread: sendReport() is a binder
+    // round trip into the Bluetooth stack and blocking the platform main thread
+    // with it at 120 Hz delays touch delivery and makes the cursor stutter.
+    private var reportThread: HandlerThread? = null
+    private var reportHandler: Handler? = null
+
+    @Volatile
+    private var reportGeneration = 0L
 
     private val bluetoothAdapter: BluetoothAdapter?
         get() =
@@ -290,10 +302,12 @@ class BluetoothMousePlugin(
     fun attach() {
         methodChannel.setMethodCallHandler(this)
         stateChannel.setStreamHandler(this)
+        ensureReportHandler()
     }
 
     fun detach() {
         stopSessionInternal(emitIdle = false)
+        releaseReportHandler()
         methodChannel.setMethodCallHandler(null)
         stateChannel.setStreamHandler(null)
         eventSink = null
@@ -316,10 +330,10 @@ class BluetoothMousePlugin(
             "sendMove" -> {
                 val dx = (call.argument<Number>("dx") ?: 0).toInt()
                 val dy = (call.argument<Number>("dy") ?: 0).toInt()
-                result.success(sendMovement(dx, dy))
+                sendMovement(dx, dy, result)
             }
-            "sendClick" -> result.success(sendClick(LEFT_BUTTON))
-            "sendRightClick" -> result.success(sendClick(RIGHT_BUTTON))
+            "sendClick" -> sendClick(LEFT_BUTTON, result)
+            "sendRightClick" -> sendClick(RIGHT_BUTTON, result)
             "stopSession" -> {
                 stopSessionInternal(emitIdle = true)
                 result.success(null)
@@ -606,23 +620,90 @@ class BluetoothMousePlugin(
         return true
     }
 
-    private fun sendMovement(rawDx: Int, rawDy: Int): Boolean {
-        val device = connectedDevice ?: return false
-        val hid = hidDevice ?: return false
+    private fun sendMovement(
+        rawDx: Int,
+        rawDy: Int,
+        result: MethodChannel.Result,
+    ) {
+        val device = connectedDevice
+        val hid = hidDevice
+        if (device == null || hid == null) {
+            result.success(false)
+            return
+        }
         val dx = rawDx.coerceIn(-MAX_REPORT_DELTA, MAX_REPORT_DELTA)
         val dy = rawDy.coerceIn(-MAX_REPORT_DELTA, MAX_REPORT_DELTA)
         if (dx == 0 && dy == 0) {
-            return true
+            result.success(true)
+            return
         }
-        return hid.sendReport(device, 0, inputReport(protocolMode, 0, dx, dy))
+        val report = inputReport(protocolMode, 0, dx, dy)
+        postReport(result) {
+            if (connectedDevice !== device) {
+                false
+            } else {
+                hid.sendReport(device, 0, report)
+            }
+        }
     }
 
-    private fun sendClick(buttonMask: Int): Boolean {
-        val device = connectedDevice ?: return false
-        val hid = hidDevice ?: return false
-        val down = hid.sendReport(device, 0, inputReport(protocolMode, 0, buttons = buttonMask))
-        val up = hid.sendReport(device, 0, inputReport(protocolMode, 0, buttons = 0))
-        return down && up
+    private fun sendClick(buttonMask: Int, result: MethodChannel.Result) {
+        val device = connectedDevice
+        val hid = hidDevice
+        if (device == null || hid == null) {
+            result.success(false)
+            return
+        }
+        postReport(result) {
+            if (connectedDevice !== device) {
+                return@postReport false
+            }
+            val down =
+                hid.sendReport(
+                    device,
+                    0,
+                    inputReport(protocolMode, 0, buttons = buttonMask),
+                )
+            val up = hid.sendReport(device, 0, inputReport(protocolMode, 0, buttons = 0))
+            down && up
+        }
+    }
+
+    private fun ensureReportHandler(): Handler? {
+        reportHandler?.let { return it }
+        val thread = HandlerThread("BluetoothMouseReports").apply { start() }
+        val handler = Handler(thread.looper)
+        reportThread = thread
+        reportHandler = handler
+        return handler
+    }
+
+    private fun releaseReportHandler() {
+        reportHandler = null
+        reportThread?.quitSafely()
+        reportThread = null
+    }
+
+    private fun postReport(result: MethodChannel.Result, block: () -> Boolean) {
+        val handler = ensureReportHandler()
+        if (handler == null) {
+            result.success(false)
+            return
+        }
+        val generation = reportGeneration
+        val posted =
+            handler.post {
+                val sent =
+                    if (generation != reportGeneration) {
+                        false
+                    } else {
+                        runCatching(block).getOrDefault(false)
+                    }
+                result.success(sent)
+            }
+        if (!posted) {
+            result.success(false)
+        }
     }
 
     private fun inputReport(
@@ -657,6 +738,9 @@ class BluetoothMousePlugin(
         profileRequestPending = false
         discoveryRequestPending = false
         connectionAttemptId++
+        // Any report still queued on the sender thread must not reach the host
+        // after the app has been unregistered.
+        reportGeneration++
         if (wasRegistered) {
             runCatching { registeredHidDevice?.unregisterApp() }
         }

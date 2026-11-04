@@ -5,28 +5,36 @@ import 'package:flutter/widgets.dart';
 import 'hid_session_state.dart';
 import 'mouse_hid_service.dart';
 
+/// Translates touchpad gestures into relative HID mouse reports.
+///
+/// Movement is forwarded on every pointer sample instead of being throttled to
+/// a fixed timer: the phone samples touches at the display refresh rate
+/// (120 Hz on modern devices) and a timer cap at ~60 Hz made the host cursor
+/// update at half of that rate, which reads as stuttering/dropped frames.
 class MouseControlController extends ChangeNotifier {
-  MouseControlController(
-    this._service, {
-    this.sensitivity = 1.5,
-    this.moveInterval = const Duration(milliseconds: 16),
-  }) : _state = _service.initialState {
+  MouseControlController(this._service, {this.sensitivity = 1.5})
+    : _state = _service.initialState {
     _subscription = _service.states.listen(
       _handleState,
       onError: _handleStreamError,
     );
   }
 
+  /// A HID relative axis is a signed 8-bit field.
+  static const int _maxReportDelta = 127;
+
+  /// A single dropped report is not worth tearing the session down; a run of
+  /// failures means the link is gone.
+  static const int _failureStreakLimit = 3;
+
   final MouseHidService _service;
   final double sensitivity;
-  final Duration moveInterval;
 
   late final StreamSubscription<HidSessionState> _subscription;
   HidSessionState _state;
   double _pendingDx = 0;
   double _pendingDy = 0;
-  DateTime _lastMoveSent = DateTime.fromMillisecondsSinceEpoch(0);
-  Timer? _moveTimer;
+  int _failureStreak = 0;
   bool _clickInFlight = false;
   bool _disposed = false;
 
@@ -40,7 +48,9 @@ class MouseControlController extends ChangeNotifier {
     }
 
     _state = next;
-    if (!next.isConnected) {
+    if (next.isConnected) {
+      _failureStreak = 0;
+    } else {
       _clearPendingMovement();
     }
     notifyListeners();
@@ -77,6 +87,7 @@ class MouseControlController extends ChangeNotifier {
     return _run(_service.openAppSettings);
   }
 
+  /// Called for every pointer sample of the drag gesture.
   void moveBy(Offset delta) {
     if (!isTouchpadEnabled || delta == Offset.zero) {
       return;
@@ -84,13 +95,7 @@ class MouseControlController extends ChangeNotifier {
 
     _pendingDx += delta.dx * sensitivity;
     _pendingDy += delta.dy * sensitivity;
-
-    final elapsed = DateTime.now().difference(_lastMoveSent);
-    if (elapsed >= moveInterval) {
-      _flushMovement();
-    } else {
-      _moveTimer ??= Timer(moveInterval - elapsed, _flushMovement);
-    }
+    _flushMovement();
   }
 
   Future<void> click() {
@@ -132,10 +137,13 @@ class MouseControlController extends ChangeNotifier {
     }
   }
 
+  /// Sends everything accumulated so far, splitting oversized deltas into
+  /// several reports so no movement is silently clamped away.
   void _flushMovement() {
-    _moveTimer?.cancel();
-    _moveTimer = null;
-    if (!isTouchpadEnabled || _disposed) {
+    if (_disposed) {
+      return;
+    }
+    if (!isTouchpadEnabled) {
       _clearPendingMovement();
       return;
     }
@@ -145,51 +153,50 @@ class MouseControlController extends ChangeNotifier {
     _pendingDx -= dx;
     _pendingDy -= dy;
 
-    if (dx == 0 && dy == 0) {
-      _scheduleRemainingMovement();
-      return;
+    while (dx != 0 || dy != 0) {
+      final stepX = dx.clamp(-_maxReportDelta, _maxReportDelta).toInt();
+      final stepY = dy.clamp(-_maxReportDelta, _maxReportDelta).toInt();
+      if (stepX == 0 && stepY == 0) {
+        break;
+      }
+      dx -= stepX;
+      dy -= stepY;
+      _dispatchMove(stepX, stepY);
     }
+  }
 
-    final sentDx = dx.clamp(-127, 127);
-    final sentDy = dy.clamp(-127, 127);
-    dx -= sentDx;
-    dy -= sentDy;
-    _pendingDx += dx;
-    _pendingDy += dy;
-    _lastMoveSent = DateTime.now();
-
+  void _dispatchMove(int dx, int dy) {
     unawaited(
       _service
-          .sendMove(sentDx, sentDy)
-          .then((sent) {
-            if (!sent && !_disposed) {
-              _handleOperationError(
-                'REPORT_SEND_FAILED',
-                '蓝牙鼠标报告发送失败，请检查连接后重试。',
-              );
-            }
-          })
+          .sendMove(dx, dy)
+          .then(_handleMoveResult)
           .catchError((Object error) {
             if (!_disposed) {
               _handleOperationError('REPORT_SEND_FAILED', '蓝牙鼠标报告发送失败：$error');
             }
           }),
     );
-    _scheduleRemainingMovement();
   }
 
-  void _scheduleRemainingMovement() {
-    if (_moveTimer != null || (_pendingDx.abs() < 1 && _pendingDy.abs() < 1)) {
+  void _handleMoveResult(bool sent) {
+    if (_disposed) {
       return;
     }
-    _moveTimer = Timer(moveInterval, _flushMovement);
+    if (sent) {
+      _failureStreak = 0;
+      return;
+    }
+    _failureStreak++;
+    if (_failureStreak >= _failureStreakLimit) {
+      _failureStreak = 0;
+      _handleOperationError('REPORT_SEND_FAILED', '蓝牙鼠标报告发送失败，请检查连接后重试。');
+    }
   }
 
   void _clearPendingMovement() {
-    _moveTimer?.cancel();
-    _moveTimer = null;
     _pendingDx = 0;
     _pendingDy = 0;
+    _failureStreak = 0;
   }
 
   Future<void> _run(Future<void> Function() operation) async {
