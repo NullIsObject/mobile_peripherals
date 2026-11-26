@@ -15,12 +15,14 @@ class MouseControlPanel extends StatefulWidget {
   State<MouseControlPanel> createState() => _MouseControlPanelState();
 }
 
-class _MouseControlPanelState extends State<MouseControlPanel> {
+class _MouseControlPanelState extends State<MouseControlPanel>
+    with WidgetsBindingObserver {
   bool _closeScheduled = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_handleControllerChange);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(
@@ -47,14 +49,23 @@ class _MouseControlPanelState extends State<MouseControlPanel> {
   }
 
   @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    widget.controller.cancelAllTouches();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_handleControllerChange);
+    widget.controller.cancelAllTouches();
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final precisionTouchpad = widget.controller.isPrecisionTouchpad;
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light,
       child: Scaffold(
@@ -65,9 +76,21 @@ class _MouseControlPanelState extends State<MouseControlPanel> {
             Positioned.fill(
               child: MouseTouchSurface(
                 enabled: widget.controller.isTouchpadEnabled,
-                onMove: widget.controller.moveBy,
-                onTap: widget.controller.click,
-                onRightClick: widget.controller.rightClick,
+                precisionTouchpad: precisionTouchpad,
+                controller: widget.controller,
+              ),
+            ),
+            Positioned(
+              top: 0,
+              left: 0,
+              child: SafeArea(
+                right: false,
+                bottom: false,
+                minimum: const EdgeInsets.only(top: 12, left: 12),
+                child: _InputModeBadge(
+                  precisionTouchpad: precisionTouchpad,
+                  supportsHaptics: widget.controller.state.supportsHaptics,
+                ),
               ),
             ),
             Positioned(
@@ -78,11 +101,11 @@ class _MouseControlPanelState extends State<MouseControlPanel> {
                 bottom: false,
                 minimum: const EdgeInsets.only(top: 12, right: 12),
                 child: Semantics(
-                  label: '退出鼠标操作',
+                  label: '退出触摸板操作',
                   button: true,
                   child: IconButton(
                     key: const Key('exit-control-panel'),
-                    tooltip: '退出鼠标操作',
+                    tooltip: '退出触摸板操作',
                     onPressed: () => Navigator.of(context).maybePop(),
                     style: IconButton.styleFrom(
                       foregroundColor: Colors.white,
@@ -95,7 +118,90 @@ class _MouseControlPanelState extends State<MouseControlPanel> {
                 ),
               ),
             ),
+            if (precisionTouchpad)
+              const Positioned(
+                left: 20,
+                right: 20,
+                bottom: 20,
+                child: SafeArea(top: false, child: _PrecisionTouchpadHint()),
+              ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _InputModeBadge extends StatelessWidget {
+  const _InputModeBadge({
+    required this.precisionTouchpad,
+    required this.supportsHaptics,
+  });
+
+  final bool precisionTouchpad;
+  final bool supportsHaptics;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const Key('input-mode-badge'),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.3),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            precisionTouchpad ? Icons.touch_app_rounded : Icons.mouse_rounded,
+            color: Colors.white,
+            size: 16,
+          ),
+          const SizedBox(width: 6),
+          Text(
+            precisionTouchpad ? 'Windows 精确式触摸板' : '鼠标兼容模式',
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (precisionTouchpad && supportsHaptics) ...[
+            const SizedBox(width: 5),
+            const Icon(
+              Icons.vibration_rounded,
+              color: Colors.white70,
+              size: 14,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _PrecisionTouchpadHint extends StatelessWidget {
+  const _PrecisionTouchpadHint();
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xCC0C221D),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0x3375D6B5)),
+        ),
+        child: const Text(
+          '单指移动、双指滚动缩放和三指手势均由 Windows 原生识别。',
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: Color(0xFFD8F3E6),
+            fontSize: 12,
+            height: 1.35,
+          ),
         ),
       ),
     );
@@ -106,15 +212,13 @@ class MouseTouchSurface extends StatefulWidget {
   const MouseTouchSurface({
     super.key,
     required this.enabled,
-    required this.onMove,
-    required this.onTap,
-    required this.onRightClick,
+    required this.precisionTouchpad,
+    required this.controller,
   });
 
   final bool enabled;
-  final ValueChanged<Offset> onMove;
-  final VoidCallback onTap;
-  final VoidCallback onRightClick;
+  final bool precisionTouchpad;
+  final MouseControlController controller;
 
   @override
   State<MouseTouchSurface> createState() => _MouseTouchSurfaceState();
@@ -128,10 +232,23 @@ class _MouseTouchSurfaceState extends State<MouseTouchSurface> {
   bool _rightClickCandidate = false;
   bool _pointerLiftedDuringSequence = false;
 
+  Size get _surfaceSize => context.size ?? Size.zero;
+
   void _handlePointerDown(PointerDownEvent event) {
     if (!widget.enabled || event.kind != PointerDeviceKind.touch) {
       return;
     }
+    if (widget.precisionTouchpad) {
+      widget.controller.beginTouch(
+        event.pointer,
+        event.localPosition,
+        _surfaceSize,
+        pressure: _normalizedPressure(event),
+        contactDiameterPixels: _contactDiameter(event),
+      );
+      return;
+    }
+
     if (_touches.isEmpty) {
       _resetTouchSequence();
       _firstTouchTime = event.timeStamp;
@@ -152,6 +269,17 @@ class _MouseTouchSurfaceState extends State<MouseTouchSurface> {
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
+    if (widget.precisionTouchpad) {
+      widget.controller.updateTouch(
+        event.pointer,
+        event.localPosition,
+        _surfaceSize,
+        pressure: _normalizedPressure(event),
+        contactDiameterPixels: _contactDiameter(event),
+      );
+      return;
+    }
+
     final contact = _touches[event.pointer];
     if (contact == null) {
       return;
@@ -165,6 +293,10 @@ class _MouseTouchSurfaceState extends State<MouseTouchSurface> {
   }
 
   void _handlePointerUp(PointerUpEvent event) {
+    if (widget.precisionTouchpad) {
+      widget.controller.endTouch(event.pointer);
+      return;
+    }
     if (!_touches.containsKey(event.pointer)) {
       return;
     }
@@ -182,11 +314,15 @@ class _MouseTouchSurfaceState extends State<MouseTouchSurface> {
         event.timeStamp - firstTouchTime <= kLongPressTimeout;
     _resetTouchSequence();
     if (shouldRightClick) {
-      widget.onRightClick();
+      widget.controller.rightClick();
     }
   }
 
   void _handlePointerCancel(PointerCancelEvent event) {
+    if (widget.precisionTouchpad) {
+      widget.controller.cancelTouch(event.pointer);
+      return;
+    }
     if (_touches.remove(event.pointer) == null) {
       return;
     }
@@ -197,17 +333,17 @@ class _MouseTouchSurfaceState extends State<MouseTouchSurface> {
   }
 
   void _handlePanUpdate(DragUpdateDetails details) {
-    if (!widget.enabled || _multiTouchSequence) {
+    if (!widget.enabled || widget.precisionTouchpad || _multiTouchSequence) {
       return;
     }
-    widget.onMove(details.delta);
+    widget.controller.moveBy(details.delta);
   }
 
   void _handleTap() {
-    if (!widget.enabled || _multiTouchSequence) {
+    if (!widget.enabled || widget.precisionTouchpad || _multiTouchSequence) {
       return;
     }
-    widget.onTap();
+    widget.controller.click();
   }
 
   void _resetTouchSequence() {
@@ -218,8 +354,42 @@ class _MouseTouchSurfaceState extends State<MouseTouchSurface> {
     _pointerLiftedDuringSequence = false;
   }
 
+  double _normalizedPressure(PointerEvent event) {
+    final range = event.pressureMax - event.pressureMin;
+    if (range > 0) {
+      return ((event.pressure - event.pressureMin) / range)
+          .clamp(0.0, 1.0)
+          .toDouble();
+    }
+    return event.pressure > 0 ? event.pressure : 1;
+  }
+
+  double _contactDiameter(PointerEvent event) {
+    final diameter = event.radiusMajor + event.radiusMinor;
+    return diameter > 2 ? diameter : 14;
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.precisionTouchpad) {
+      return Semantics(
+        label: 'Windows 精确式触摸板',
+        hint: '多指接触由 Windows 原生处理',
+        child: Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: _handlePointerDown,
+          onPointerMove: _handlePointerMove,
+          onPointerUp: _handlePointerUp,
+          onPointerCancel: _handlePointerCancel,
+          child: const ColoredBox(
+            key: Key('touch-surface'),
+            color: Color(0xFF173A32),
+            child: CustomPaint(painter: _DotGridPainter()),
+          ),
+        ),
+      );
+    }
+
     return Semantics(
       label: '蓝牙鼠标触控板',
       hint: '单指拖动移动光标，单指轻触单击，双指轻触右键',

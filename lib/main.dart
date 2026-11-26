@@ -20,7 +20,7 @@ class MobileMouseApp extends StatelessWidget {
     );
 
     return MaterialApp(
-      title: '手机鼠标',
+      title: '手机触摸板',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: colorScheme,

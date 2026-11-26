@@ -18,18 +18,24 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.Settings
+import android.util.Log
 import android.view.WindowManager
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.security.MessageDigest
+import kotlin.math.max
 
 class BluetoothMousePlugin(
     private val activity: Activity,
     messenger: BinaryMessenger,
 ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
     private companion object {
+        const val TAG = "PrecisionTouchpad"
         const val METHOD_CHANNEL = "mobile_peripherals/hid"
         const val STATE_CHANNEL = "mobile_peripherals/hid_state"
         const val REQUEST_PERMISSIONS = 7101
@@ -38,42 +44,15 @@ class BluetoothMousePlugin(
         const val DISCOVERABLE_DURATION_SECONDS = 120
         const val PROFILE_TIMEOUT_MS = 6_000L
         const val REGISTRATION_TIMEOUT_MS = 6_000L
-        const val CONNECTION_TIMEOUT_MS = 12_000L
+        const val CONNECTION_TIMEOUT_MS = 20_000L
+        const val PTP_HANDSHAKE_TIMEOUT_MS = 3_000L
         const val LAST_HOST_ADDRESS = "last_host_address"
+        const val HOST_DESCRIPTOR_FINGERPRINT = "host_descriptor_fingerprint"
+        const val SESSION_REQUESTED = "session_requested"
+        const val DISCOVERABLE_UNTIL = "discoverable_until"
         const val MAX_REPORT_DELTA = 127
         const val LEFT_BUTTON = 0x01
         const val RIGHT_BUTTON = 0x02
-
-        val MOUSE_REPORT_DESCRIPTOR =
-            byteArrayOf(
-                0x05, 0x01, // Usage Page (Generic Desktop)
-                0x09, 0x02, // Usage (Mouse)
-                0xA1.toByte(), 0x01, // Collection (Application)
-                0x09, 0x01, // Usage (Pointer)
-                0xA1.toByte(), 0x00, // Collection (Physical)
-                0x05, 0x09, // Usage Page (Buttons)
-                0x19, 0x01, // Usage Minimum (1)
-                0x29, 0x03, // Usage Maximum (3)
-                0x15, 0x00, // Logical Minimum (0)
-                0x25, 0x01, // Logical Maximum (1)
-                0x95.toByte(), 0x03, // Report Count (3)
-                0x75, 0x01, // Report Size (1)
-                0x81.toByte(), 0x02, // Input (Data, Variable, Absolute)
-                0x95.toByte(), 0x01, // Report Count (1)
-                0x75, 0x05, // Report Size (5)
-                0x81.toByte(), 0x03, // Input (Constant, Variable, Absolute)
-                0x05, 0x01, // Usage Page (Generic Desktop)
-                0x09, 0x30, // Usage (X)
-                0x09, 0x31, // Usage (Y)
-                0x09, 0x38, // Usage (Wheel)
-                0x15, 0x81.toByte(), // Logical Minimum (-127)
-                0x25, 0x7F, // Logical Maximum (127)
-                0x75, 0x08, // Report Size (8)
-                0x95.toByte(), 0x03, // Report Count (3)
-                0x81.toByte(), 0x06, // Input (Data, Variable, Relative)
-                0xC0.toByte(), // End Collection
-                0xC0.toByte(), // End Collection
-            )
     }
 
     private val methodChannel = MethodChannel(messenger, METHOD_CHANNEL)
@@ -81,6 +60,25 @@ class BluetoothMousePlugin(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val preferences =
         activity.getSharedPreferences("mobile_peripherals", Context.MODE_PRIVATE)
+    private val vibrator: Vibrator? =
+        runCatching {
+            activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }.getOrNull()
+
+    // A phone vibration motor is not a Windows PTP haptic actuator. Advertising
+    // haptics without a real force sensor and click actuator makes Windows treat
+    // the surface as a haptic clickpad and can reject otherwise valid input.
+    private val supportsHaptics = false
+
+    private var descriptorPlan: PtpDescriptorPlan = createDescriptorPlan()
+
+    private fun createDescriptorPlan(): PtpDescriptorPlan {
+        val (panelWidth, panelHeight) = panelDimensionsMm()
+        return PrecisionTouchpadDescriptor(panelWidth, panelHeight, supportsHaptics).plan()
+    }
+
+    private val descriptor: ByteArray
+        get() = descriptorPlan.descriptor
 
     private var eventSink: EventChannel.EventSink? = null
     private var hidDevice: BluetoothHidDevice? = null
@@ -88,7 +86,6 @@ class BluetoothMousePlugin(
     private var activeHost: BluetoothDevice? = null
     private var protocolMode = BluetoothHidDevice.PROTOCOL_REPORT_MODE.toInt()
     private var currentConnectionState = BluetoothProfile.STATE_DISCONNECTED
-    private var lastState = stateMap("idle")
     private var sessionActive = false
     private var hidRegistered = false
     private var profileRequestPending = false
@@ -97,6 +94,30 @@ class BluetoothMousePlugin(
     private var pendingStartAfterPermission = false
     private var receiverRegistered = false
     private var connectionAttemptId = 0L
+    private var pendingReconnectAfterRegistration = false
+    private var registrationRecoveryAttempts = 0
+    private var inputMode = PtpInputMode.AWAITING_HOST
+    private var surfaceReportingEnabled = true
+    private var buttonReportingEnabled = true
+    private var latencyMode = 0
+    private var buttonThresholdLevel = PrecisionTouchpadProtocol.DEFAULT_BUTTON_LEVEL
+    private var hapticIntensityLevel =
+        PrecisionTouchpadProtocol.DEFAULT_HAPTIC_INTENSITY_LEVEL
+    private var latestContacts = emptyList<PtpContactInput>()
+    private var latestScanTime = 0
+    private var previousButtonPressed = false
+    private var touchFramesBlockedUntilEmpty = false
+    private var handshakeAttemptId = 0L
+    private var certificationBlob =
+        PrecisionTouchpadProtocol.placeholderCertificationBlob()
+    private var lastState = stateMap("idle")
+    private var discoverableUntilEpochMs =
+        preferences.getLong(DISCOVERABLE_UNTIL, 0L)
+    private val descriptorFingerprint: String by lazy {
+        MessageDigest.getInstance("SHA-256")
+            .digest(descriptor)
+            .joinToString(separator = "") { "%02x".format(it.toInt() and 0xff) }
+    }
 
     private val bluetoothAdapter: BluetoothAdapter?
         get() =
@@ -148,22 +169,84 @@ class BluetoothMousePlugin(
                     hidRegistered = false
                     connectedDevice = null
                     currentConnectionState = BluetoothProfile.STATE_DISCONNECTED
+                    if (bluetoothAdapter?.isEnabled == true &&
+                        registrationRecoveryAttempts < 3
+                    ) {
+                        registrationRecoveryAttempts++
+                        knownBondedHost()?.let {
+                            pendingReconnectAfterRegistration = true
+                        }
+                        Log.i(
+                            TAG,
+                            "HID app unregistered unexpectedly; " +
+                                "recovery attempt=$registrationRecoveryAttempts",
+                        )
+                        publishState(
+                            "registering",
+                            message = "蓝牙服务已重新连接，正在恢复 HID 服务。",
+                        )
+                        mainHandler.postDelayed(
+                            {
+                                if (sessionActive &&
+                                    bluetoothAdapter?.isEnabled == true
+                                ) {
+                                    registerHidApplication()
+                                }
+                            },
+                            500L,
+                        )
+                        return
+                    }
                     if (bluetoothAdapter?.isEnabled != true) {
-                        publishState("bluetoothOff", message = "蓝牙已关闭，请重新启动鼠标模式。")
+                        publishState(
+                            "bluetoothOff",
+                            message = "蓝牙已关闭，请重新启动触摸板模式。",
+                        )
                         clearKeepScreenOn()
                         sessionActive = false
                         closeCurrentProfileProxy()
                         releaseBluetoothReceiver()
                     } else {
-                        fail("REGISTRATION_FAILED", "蓝牙鼠标服务已注销，请重新启动。")
+                        fail("REGISTRATION_FAILED", "蓝牙触摸板服务已注销，请重新启动。")
                     }
                     return
                 }
 
+                registrationRecoveryAttempts = 0
+                Log.i(
+                    TAG,
+                    "HID app registered; kind=${descriptorPlan.kind}; " +
+                        "bytes=${descriptor.size}; contacts=${descriptorPlan.maxContacts}; " +
+                        "haptics=$supportsHaptics; fingerprint=$descriptorFingerprint; " +
+                        "descriptor=${descriptor.toHex(Int.MAX_VALUE)}",
+                )
                 pluggedDevice?.let {
                     activeHost = it
                 }
-                publishState("registering", message = "蓝牙鼠标服务已就绪，正在请求可发现权限。")
+                publishState(
+                    "registering",
+                    message = "蓝牙触摸板服务已就绪，正在请求可发现权限。",
+                )
+                if (pendingReconnectAfterRegistration) {
+                    pendingReconnectAfterRegistration = false
+                    knownBondedHost()
+                        ?.let { connectToHost(it) }
+                    return
+                }
+                knownBondedHost()?.let { host ->
+                    if (descriptorChangedForHost()) {
+                        markRepairRequired(
+                            "PTP_DESCRIPTOR_CHANGED",
+                            "电脑仍缓存旧版触摸板描述符，请重新配对。",
+                        )
+                    } else {
+                        connectToHost(host)
+                    }
+                    return
+                }
+                if (discoverableUntilEpochMs > System.currentTimeMillis()) {
+                    return
+                }
                 launchDiscoverability()
             }
 
@@ -180,21 +263,30 @@ class BluetoothMousePlugin(
                         publishState(
                             "connecting",
                             hostName = deviceName(device),
-                            message = "正在建立蓝牙鼠标连接。",
+                            message = "正在建立蓝牙触摸板连接。",
                         )
                     }
                     BluetoothProfile.STATE_CONNECTED -> {
                         connectionAttemptId++
                         connectedDevice = device
                         rememberHost(device)
+                        resetHostNegotiatedState()
+                        if (hostAlreadyAcceptedDescriptor(device)) {
+                            inputMode = PtpInputMode.PRECISION_TOUCHPAD
+                            touchFramesBlockedUntilEmpty = false
+                        }
                         publishState(
                             "connected",
                             hostName = deviceName(device),
-                            message = "蓝牙鼠标连接成功。",
+                            message = "蓝牙连接成功，正在等待主机选择报告模式。",
                         )
+                        waitForHostHandshake(device)
                     }
                     BluetoothProfile.STATE_DISCONNECTED -> {
+                        handshakeAttemptId++
+                        releaseCurrentInput()
                         connectedDevice = null
+                        resetHostNegotiatedState()
                         if (previousState == BluetoothProfile.STATE_CONNECTED ||
                             previousState == BluetoothProfile.STATE_CONNECTING
                         ) {
@@ -215,8 +307,27 @@ class BluetoothMousePlugin(
                 id: Byte,
                 bufferSize: Int,
             ) {
-                val report = inputReport(protocolMode, bufferSize)
-                hidDevice?.replyReport(device, type, id, report)
+                val reportId = id.toInt() and 0xff
+                Log.i(
+                    TAG,
+                    "GET_REPORT type=$type id=$reportId buffer=$bufferSize",
+                )
+                val report =
+                    when (type) {
+                        BluetoothHidDevice.REPORT_TYPE_FEATURE ->
+                            featureReport(reportId)
+                        BluetoothHidDevice.REPORT_TYPE_INPUT ->
+                            inputReportFor(reportId)
+                        else -> null
+                    }
+                if (report == null) {
+                    hidDevice?.reportError(
+                        device,
+                        BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ,
+                    )
+                } else {
+                    hidDevice?.replyReport(device, type, id, report)
+                }
             }
 
             override fun onSetReport(
@@ -225,25 +336,52 @@ class BluetoothMousePlugin(
                 id: Byte,
                 data: ByteArray,
             ) {
-                hidDevice?.reportError(
-                    device,
-                    BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ,
+                Log.i(
+                    TAG,
+                    "SET_REPORT type=$type id=${id.toInt() and 0xff} data=${data.toHex()}",
                 )
+                val accepted =
+                    type == BluetoothHidDevice.REPORT_TYPE_FEATURE &&
+                        handleFeatureReport(id.toInt() and 0xff, data)
+                if (!accepted) {
+                    hidDevice?.reportError(
+                        device,
+                        BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ,
+                    )
+                }
+            }
+
+            override fun onInterruptData(
+                device: BluetoothDevice,
+                reportId: Byte,
+                data: ByteArray,
+            ) {
+                if ((reportId.toInt() and 0xff) == PtpReportIds.HAPTIC_OUTPUT) {
+                    playHapticCommand(PrecisionTouchpadProtocol.parseHapticOutput(data))
+                }
             }
 
             override fun onSetProtocol(device: BluetoothDevice, protocol: Byte) {
-                protocolMode = protocol.toInt()
+                protocolMode = protocol.toInt() and 0xff
+                Log.i(TAG, "SET_PROTOCOL mode=$protocolMode")
+                if (protocolMode == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt() &&
+                    descriptorContainsMouseCollection()
+                ) {
+                    switchInputMode(PtpInputMode.MOUSE_FALLBACK)
+                }
             }
 
             override fun onVirtualCableUnplug(device: BluetoothDevice) {
+                releaseCurrentInput()
                 connectedDevice = null
                 currentConnectionState = BluetoothProfile.STATE_DISCONNECTED
+                resetHostNegotiatedState()
                 if (sessionActive) {
                     publishState(
                         "error",
                         hostName = deviceName(device),
                         errorCode = "HOST_DISCONNECTED",
-                        message = "电脑已移除虚拟 HID 连接，可以重试。",
+                        message = "电脑已移除 HID 连接，可以重试。",
                     )
                 }
             }
@@ -270,14 +408,16 @@ class BluetoothMousePlugin(
                                 BluetoothAdapter.ERROR,
                             )
                         if (state == BluetoothAdapter.STATE_OFF && sessionActive) {
+                            releaseCurrentInput()
                             connectedDevice = null
                             currentConnectionState = BluetoothProfile.STATE_DISCONNECTED
                             sessionActive = false
                             hidRegistered = false
+                            resetHostNegotiatedState()
                             clearKeepScreenOn()
                             publishState(
                                 "bluetoothOff",
-                                message = "蓝牙已关闭，请重新启动鼠标模式。",
+                                message = "蓝牙已关闭，请重新启动触摸板模式。",
                             )
                             closeCurrentProfileProxy()
                             releaseBluetoothReceiver()
@@ -290,10 +430,17 @@ class BluetoothMousePlugin(
     fun attach() {
         methodChannel.setMethodCallHandler(this)
         stateChannel.setStreamHandler(this)
+        if (preferences.getBoolean(SESSION_REQUESTED, false) && !sessionActive) {
+            mainHandler.post {
+                if (!sessionActive) {
+                    startSession()
+                }
+            }
+        }
     }
 
     fun detach() {
-        stopSessionInternal(emitIdle = false)
+        stopSessionInternal(emitIdle = false, clearRequested = false)
         methodChannel.setMethodCallHandler(null)
         stateChannel.setStreamHandler(null)
         eventSink = null
@@ -313,6 +460,8 @@ class BluetoothMousePlugin(
             "startSession" -> result.success(startSession())
             "requestDiscoverable" -> result.success(requestDiscoverable())
             "retryConnection" -> result.success(retryConnection())
+            "ensureSession" -> result.success(ensureSession())
+            "resetPairing" -> result.success(resetKnownHostPairing())
             "sendMove" -> {
                 val dx = (call.argument<Number>("dx") ?: 0).toInt()
                 val dy = (call.argument<Number>("dy") ?: 0).toInt()
@@ -320,6 +469,8 @@ class BluetoothMousePlugin(
             }
             "sendClick" -> result.success(sendClick(LEFT_BUTTON))
             "sendRightClick" -> result.success(sendClick(RIGHT_BUTTON))
+            "sendTouchFrame" -> result.success(sendTouchFrame(call))
+            "cancelTouches" -> result.success(cancelTouches())
             "stopSession" -> {
                 stopSessionInternal(emitIdle = true)
                 result.success(null)
@@ -347,7 +498,7 @@ class BluetoothMousePlugin(
             publishState(
                 "permissionDenied",
                 errorCode = "PERMISSION_DENIED",
-                message = "没有“附近设备”权限，无法创建蓝牙鼠标。",
+                message = "缺少“附近设备”权限，无法创建蓝牙触摸板。",
             )
         }
     }
@@ -362,7 +513,7 @@ class BluetoothMousePlugin(
                     clearKeepScreenOn()
                     publishState(
                         "bluetoothOff",
-                        message = "蓝牙未开启，无法启动蓝牙鼠标。",
+                        message = "蓝牙未开启，无法启动蓝牙触摸板。",
                     )
                 }
             }
@@ -370,12 +521,17 @@ class BluetoothMousePlugin(
                 discoveryRequestPending = false
                 if (resultCode > 0) {
                     val seconds = resultCode.coerceAtMost(300)
+                    discoverableUntilEpochMs =
+                        System.currentTimeMillis() + seconds * 1_000L
+                    preferences
+                        .edit()
+                        .putLong(DISCOVERABLE_UNTIL, discoverableUntilEpochMs)
+                        .apply()
                     publishState(
                         "discoverable",
                         hostName = activeHost?.let(::deviceName),
                         message = "请在电脑的蓝牙设置中搜索并配对此手机。",
-                        discoverableUntilEpochMs =
-                            System.currentTimeMillis() + seconds * 1_000L,
+                        discoverableUntilEpochMs = discoverableUntilEpochMs,
                     )
                 } else {
                     fail(
@@ -392,7 +548,7 @@ class BluetoothMousePlugin(
             publishState(
                 "unsupported",
                 errorCode = "UNSUPPORTED_PLATFORM",
-                message = "Android 9 或更高版本才支持蓝牙 HID 鼠标。",
+                message = "Android 9 或更高版本才支持蓝牙 HID 设备。",
             )
             return false
         }
@@ -406,6 +562,7 @@ class BluetoothMousePlugin(
         }
 
         sessionActive = true
+        preferences.edit().putBoolean(SESSION_REQUESTED, true).apply()
         keepScreenOn()
         if (!hasRequiredPermissions()) {
             pendingStartAfterPermission = true
@@ -441,15 +598,20 @@ class BluetoothMousePlugin(
             return
         }
 
-        publishState("registering", message = "正在注册蓝牙鼠标服务。")
+        publishState("registering", message = "正在注册蓝牙 Precision Touchpad 服务。")
         if (hidDevice != null) {
             registerHidApplication()
             return
         }
+        requestHidProfile()
+    }
+
+    private fun requestHidProfile() {
         if (profileRequestPending) {
             return
         }
 
+        val adapter = bluetoothAdapter ?: return
         profileRequestPending = true
         val accepted =
             adapter.getProfileProxy(
@@ -481,13 +643,21 @@ class BluetoothMousePlugin(
 
         registrationRequestPending = true
         ensureBluetoothReceiver()
+        val subclass =
+            when (descriptorPlan.kind) {
+                PtpDescriptorKind.FULL,
+                PtpDescriptorKind.COMPACT,
+                -> BluetoothHidDevice.SUBCLASS2_DIGITIZER_TABLET
+                PtpDescriptorKind.MOUSE_FALLBACK ->
+                    BluetoothHidDevice.SUBCLASS1_MOUSE
+            }
         val sdp =
             BluetoothHidDeviceAppSdpSettings(
-                "手机鼠标",
-                "Touchscreen Bluetooth Mouse",
-                "Mobile Peripherals",
-                BluetoothHidDevice.SUBCLASS1_MOUSE,
-                MOUSE_REPORT_DESCRIPTOR,
+                "PTP",
+                "Touchpad",
+                "App",
+                subclass,
+                descriptor,
             )
         val accepted =
             device.registerApp(
@@ -499,14 +669,14 @@ class BluetoothMousePlugin(
             )
         if (!accepted) {
             registrationRequestPending = false
-            fail("REGISTRATION_FAILED", "无法注册蓝牙 HID 鼠标服务。")
+            fail("REGISTRATION_FAILED", "无法注册蓝牙触摸板服务。")
             return
         }
         mainHandler.postDelayed(
             {
                 if (registrationRequestPending && sessionActive) {
                     registrationRequestPending = false
-                    fail("REGISTRATION_FAILED", "注册蓝牙鼠标服务超时，请重试。")
+                    fail("REGISTRATION_FAILED", "注册蓝牙触摸板服务超时，请重试。")
                 }
             },
             REGISTRATION_TIMEOUT_MS,
@@ -526,6 +696,9 @@ class BluetoothMousePlugin(
     private fun launchDiscoverability(): Boolean {
         if (discoveryRequestPending || !sessionActive || !hidRegistered) {
             return false
+        }
+        if (discoverableUntilEpochMs > System.currentTimeMillis()) {
+            return true
         }
         discoveryRequestPending = true
         return try {
@@ -573,6 +746,199 @@ class BluetoothMousePlugin(
         return launchDiscoverability()
     }
 
+    private fun ensureSession(): Boolean {
+        if (!sessionActive) {
+            return false
+        }
+        val adapter = bluetoothAdapter
+        if (adapter == null) {
+            fail("BLUETOOTH_UNAVAILABLE", "此设备没有可用的蓝牙适配器。")
+            return false
+        }
+        if (!adapter.isEnabled) {
+            publishState(
+                "bluetoothOff",
+                errorCode = "BLUETOOTH_OFF",
+                message = "蓝牙已关闭，请重新启动触摸板模式。",
+            )
+            return false
+        }
+        if (!hasRequiredPermissions()) {
+            publishState(
+                "permissionDenied",
+                errorCode = "PERMISSION_DENIED",
+                message = "缺少“附近设备”权限，无法恢复蓝牙触摸板。",
+            )
+            return false
+        }
+
+        val host = knownBondedHost()
+        pendingReconnectAfterRegistration = host != null
+        if (hidDevice == null) {
+            requestHidProfile()
+            return true
+        }
+        if (!hidRegistered) {
+            registrationRecoveryAttempts = 0
+            registerHidApplication()
+            return true
+        }
+        if (connectedDevice != null) {
+            return true
+        }
+        return host?.let(::connectToHost)
+            ?: if (discoverableUntilEpochMs > System.currentTimeMillis()) {
+                true
+            } else {
+                launchDiscoverability()
+            }
+    }
+
+    private fun resetKnownHostPairing(): Boolean {
+        val adapter = bluetoothAdapter
+        if (adapter == null || !adapter.isEnabled) {
+            fail("BLUETOOTH_OFF", "蓝牙未开启，无法重新配对。")
+            return false
+        }
+        if (!hasRequiredPermissions()) {
+            fail("PERMISSION_DENIED", "缺少“附近设备”权限，无法重新配对。")
+            return false
+        }
+
+        val host = activeHost ?: knownBondedHost()
+        handshakeAttemptId++
+        if (host == null) {
+            clearSavedHost()
+            publishState(
+                "registering",
+                message = "正在准备重新配对。",
+            )
+            mainHandler.postDelayed(
+                {
+                    if (sessionActive) {
+                        launchDiscoverability()
+                    }
+                },
+                300L,
+            )
+            return true
+        }
+
+        val accepted =
+            runCatching {
+                if (host.bondState == BluetoothDevice.BOND_BONDED) {
+                    removeBondCompat(host)
+                } else {
+                    true
+                }
+            }.getOrElse { error ->
+                fail(
+                    "PAIRING_RESET_FAILED",
+                    "无法解除旧配对：${error.message}",
+                )
+                false
+            }
+        if (!accepted) {
+            activity.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            publishState(
+                "repairRequired",
+                hostName = deviceName(host),
+                errorCode = "PAIRING_RESET_MANUAL",
+                message = "系统未允许自动解除配对，请在蓝牙设置中取消当前电脑的配对。",
+            )
+            return false
+        }
+
+        clearSavedHost()
+        discoverableUntilEpochMs = 0L
+        activeHost = null
+        connectedDevice = null
+        currentConnectionState = BluetoothProfile.STATE_DISCONNECTED
+        resetHostNegotiatedState()
+        publishState(
+            "registering",
+            message = "已解除旧配对，正在准备重新配对。",
+        )
+        mainHandler.postDelayed(
+            {
+                if (sessionActive && hidRegistered) {
+                    launchDiscoverability()
+                }
+            },
+            700L,
+        )
+        return true
+    }
+
+    private fun clearSavedHost() {
+        preferences
+            .edit()
+            .remove(LAST_HOST_ADDRESS)
+            .remove(HOST_DESCRIPTOR_FINGERPRINT)
+            .remove(DISCOVERABLE_UNTIL)
+            .apply()
+    }
+
+    private fun removeBondCompat(device: BluetoothDevice): Boolean =
+        runCatching {
+            device.javaClass
+                .getMethod("removeBond")
+                .invoke(device) as? Boolean == true
+        }.getOrDefault(false)
+
+    private fun waitForHostHandshake(device: BluetoothDevice) {
+        if (descriptorPlan.reportProfile == null || descriptorContainsMouseCollection()) {
+            return
+        }
+        val attemptId = ++handshakeAttemptId
+        mainHandler.postDelayed(
+            {
+                if (attemptId == handshakeAttemptId &&
+                    connectedDevice == device &&
+                    inputMode == PtpInputMode.AWAITING_HOST &&
+                    sessionActive
+                ) {
+                    markRepairRequired(
+                        "PTP_HANDSHAKE_TIMEOUT",
+                        "电脑没有启用精确式触摸板，请重新配对。",
+                    )
+                }
+            },
+            PTP_HANDSHAKE_TIMEOUT_MS,
+        )
+    }
+
+    private fun markRepairRequired(code: String, message: String) {
+        handshakeAttemptId++
+        releaseCurrentInput()
+        publishState(
+            "repairRequired",
+            hostName = connectedDevice?.let(::deviceName) ?: activeHost?.let(::deviceName),
+            errorCode = code,
+            message = message,
+        )
+    }
+
+    private fun rememberAcceptedDescriptor(device: BluetoothDevice) {
+        preferences
+            .edit()
+            .putString(LAST_HOST_ADDRESS, device.address)
+            .putString(HOST_DESCRIPTOR_FINGERPRINT, descriptorFingerprint)
+            .apply()
+    }
+
+    private fun descriptorChangedForHost(): Boolean {
+        val acceptedFingerprint =
+            preferences.getString(HOST_DESCRIPTOR_FINGERPRINT, null)
+        return !acceptedFingerprint.isNullOrBlank() &&
+            acceptedFingerprint != descriptorFingerprint
+    }
+
+    private fun hostAlreadyAcceptedDescriptor(device: BluetoothDevice): Boolean =
+        preferences.getString(LAST_HOST_ADDRESS, null) == device.address &&
+            preferences.getString(HOST_DESCRIPTOR_FINGERPRINT, null) ==
+            descriptorFingerprint
+
     private fun connectToHost(device: BluetoothDevice): Boolean {
         val hid = hidDevice ?: return false
         if (!hidRegistered || !sessionActive) {
@@ -583,7 +949,7 @@ class BluetoothMousePlugin(
         publishState(
             "connecting",
             hostName = deviceName(device),
-            message = "正在建立蓝牙鼠标连接。",
+            message = "正在建立蓝牙触摸板连接。",
         )
         val accepted = hid.connect(device)
         if (!accepted) {
@@ -606,26 +972,266 @@ class BluetoothMousePlugin(
         return true
     }
 
+    private fun switchInputMode(newMode: PtpInputMode) {
+        Log.i(TAG, "Input mode ${inputMode.wireValue} -> ${newMode.wireValue}")
+        if (inputMode == newMode && connectedDevice != null) {
+            publishConnectedState()
+            return
+        }
+        releaseCurrentInput()
+        inputMode = newMode
+        touchFramesBlockedUntilEmpty = true
+        latestContacts = emptyList()
+        previousButtonPressed = false
+        if (connectedDevice != null) {
+            publishConnectedState(
+                if (newMode == PtpInputMode.PRECISION_TOUCHPAD) {
+                    "Windows 精确式触摸板模式已启用。"
+                } else {
+                    "已切换到鼠标兼容模式。"
+                },
+            )
+        } else {
+            publishState("idle")
+        }
+    }
+
+    private fun handleFeatureReport(reportId: Int, data: ByteArray): Boolean =
+        when (reportId) {
+            PtpReportIds.CONFIGURATION -> {
+                val requestedMode = PrecisionTouchpadProtocol.parseInputMode(data)
+                if (requestedMode == PtpInputMode.PRECISION_TOUCHPAD) {
+                    handshakeAttemptId++
+                    connectedDevice?.let(::rememberAcceptedDescriptor)
+                    switchInputMode(PtpInputMode.PRECISION_TOUCHPAD)
+                } else if (!descriptorContainsMouseCollection()) {
+                    markRepairRequired(
+                        "PTP_NOT_ENABLED",
+                        "电脑未启用精确式触摸板，请重新配对后重试。",
+                    )
+                } else {
+                    switchInputMode(PtpInputMode.MOUSE_FALLBACK)
+                }
+                true
+            }
+            PtpReportIds.SELECTIVE_REPORTING -> {
+                val (surface, button) =
+                    PrecisionTouchpadProtocol.parseSelectiveReporting(data)
+                surfaceReportingEnabled = surface
+                buttonReportingEnabled = button
+                if (!button) {
+                    previousButtonPressed = false
+                }
+                publishConnectedState()
+                true
+            }
+            PtpReportIds.LATENCY_MODE -> {
+                latencyMode = data.firstOrNull()?.toInt()?.and(0xff) ?: 0
+                true
+            }
+            PtpReportIds.BUTTON_PRESS_THRESHOLD -> {
+                buttonThresholdLevel =
+                    PrecisionTouchpadProtocol.parseButtonThresholdLevel(data)
+                publishConnectedState()
+                true
+            }
+            PtpReportIds.HAPTIC_INTENSITY -> {
+                hapticIntensityLevel =
+                    PrecisionTouchpadProtocol.parseHapticIntensityLevel(data)
+                publishConnectedState()
+                true
+            }
+            PtpReportIds.CERTIFICATION -> {
+                if (data.size >= 256) {
+                    certificationBlob = data.copyOf(256)
+                }
+                true
+            }
+            else -> false
+        }
+
+    private fun featureReport(reportId: Int): ByteArray? =
+        when (reportId) {
+            PtpReportIds.CONFIGURATION ->
+                byteArrayOf(
+                    if (inputMode == PtpInputMode.PRECISION_TOUCHPAD) 3 else 0,
+                )
+            PtpReportIds.DEVICE_CAPABILITIES ->
+                PrecisionTouchpadProtocol.deviceCapabilities(
+                    descriptorPlan.maxContacts.coerceAtLeast(1),
+                )
+            PtpReportIds.CERTIFICATION -> certificationBlob.copyOf()
+            PtpReportIds.SELECTIVE_REPORTING ->
+                byteArrayOf(
+                    (
+                        (if (surfaceReportingEnabled) 0x01 else 0) or
+                            (if (buttonReportingEnabled) 0x02 else 0)
+                    ).toByte(),
+                )
+            PtpReportIds.LATENCY_MODE -> byteArrayOf(latencyMode.toByte())
+            PtpReportIds.BUTTON_PRESS_THRESHOLD ->
+                byteArrayOf(buttonThresholdLevel.toByte(), 0)
+            PtpReportIds.HAPTIC_INTENSITY -> {
+                if (supportsHaptics) {
+                    byteArrayOf(hapticIntensityLevel.toByte())
+                } else {
+                    null
+                }
+            }
+            PtpReportIds.HAPTIC_WAVEFORM_INFO -> {
+                if (supportsHaptics) {
+                    PrecisionTouchpadProtocol.hapticWaveformInfo()
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+
+    private fun inputReportFor(reportId: Int): ByteArray? =
+        when (reportId) {
+            0 ->
+                if (protocolMode == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt()) {
+                    mouseInputReport(protocolMode, 0)
+                } else {
+                    null
+                }
+            PtpReportIds.MOUSE ->
+                mouseInputReport(protocolMode, 0)
+            PtpReportIds.TOUCHPAD ->
+                descriptorPlan.reportProfile?.let { profile ->
+                    PrecisionTouchpadProtocol.encodeTouchFrame(
+                        PrecisionTouchpadProtocol.releaseFrame(
+                            latestContacts,
+                            latestScanTime,
+                        ),
+                        profile,
+                    )
+                }
+            else -> null
+        }
+
     private fun sendMovement(rawDx: Int, rawDy: Int): Boolean {
-        val device = connectedDevice ?: return false
-        val hid = hidDevice ?: return false
+        if (connectedDevice == null || hidDevice == null) {
+            return false
+        }
+        if (inputMode == PtpInputMode.PRECISION_TOUCHPAD) {
+            return false
+        }
         val dx = rawDx.coerceIn(-MAX_REPORT_DELTA, MAX_REPORT_DELTA)
         val dy = rawDy.coerceIn(-MAX_REPORT_DELTA, MAX_REPORT_DELTA)
         if (dx == 0 && dy == 0) {
             return true
         }
-        return hid.sendReport(device, 0, inputReport(protocolMode, 0, dx, dy))
+        return sendMouseReport(dx = dx, dy = dy)
     }
 
     private fun sendClick(buttonMask: Int): Boolean {
-        val device = connectedDevice ?: return false
-        val hid = hidDevice ?: return false
-        val down = hid.sendReport(device, 0, inputReport(protocolMode, 0, buttons = buttonMask))
-        val up = hid.sendReport(device, 0, inputReport(protocolMode, 0, buttons = 0))
+        if (connectedDevice == null || hidDevice == null) {
+            return false
+        }
+        if (inputMode == PtpInputMode.PRECISION_TOUCHPAD) {
+            return false
+        }
+        val down = sendMouseReport(buttons = buttonMask)
+        val up = sendMouseReport(buttons = 0)
         return down && up
     }
 
-    private fun inputReport(
+    private fun sendTouchFrame(call: MethodCall): Boolean {
+        val device = connectedDevice ?: return false
+        val hid = hidDevice ?: return false
+        if (inputMode != PtpInputMode.PRECISION_TOUCHPAD) {
+            return true
+        }
+        val frame = parseTouchFrame(call) ?: return false
+        latestScanTime = frame.scanTime
+
+        if (touchFramesBlockedUntilEmpty) {
+            if (frame.contacts.any { it.tip }) {
+                return true
+            }
+            touchFramesBlockedUntilEmpty = false
+        }
+
+        val requestedButtonMask =
+            if (buttonReportingEnabled) {
+                frame.buttonMask and 0x01
+            } else {
+                0
+            }
+        val encodedContacts =
+            if (surfaceReportingEnabled) {
+                frame.contacts.take(descriptorPlan.maxContacts)
+            } else {
+                emptyList()
+            }
+        val reportProfile = descriptorPlan.reportProfile ?: return false
+        latestContacts = encodedContacts
+        val report =
+            PrecisionTouchpadProtocol.encodeTouchFrame(
+                frame.copy(
+                    contacts = encodedContacts,
+                    buttonMask = requestedButtonMask,
+                ),
+                reportProfile,
+            )
+        Log.v(
+            TAG,
+            "TOUCH_FRAME contacts=${encodedContacts.size} " +
+                "scan=${frame.scanTime and 0xffff} buttons=$requestedButtonMask " +
+                "data=${report.toHex()}",
+        )
+        val sent =
+            hid.sendReport(
+                device,
+                PtpReportIds.TOUCHPAD,
+                report,
+            )
+        Log.v(
+            TAG,
+            "TOUCH_FRAME_RESULT sent=$sent contacts=${encodedContacts.size}",
+        )
+        if (sent) {
+            val pressed = (requestedButtonMask and 0x01) != 0
+            if (pressed != previousButtonPressed) {
+                playDeviceButtonHaptic(pressed)
+                previousButtonPressed = pressed
+            }
+        }
+        return sent
+    }
+
+    private fun parseTouchFrame(call: MethodCall): PtpTouchFrame? {
+        val rawContacts = call.argument<List<*>>("contacts") ?: return null
+        val contacts =
+            rawContacts.take(PrecisionTouchpadProtocol.MAX_CONTACTS).mapNotNull {
+                val map = it as? Map<*, *> ?: return@mapNotNull null
+                PtpContactInput(
+                    contactId =
+                        (map["id"] as? Number)?.toInt()
+                            ?.coerceIn(0, PrecisionTouchpadProtocol.MAX_CONTACTS - 1)
+                            ?: return@mapNotNull null,
+                    normalizedX = (map["x"] as? Number)?.toFloat() ?: 0f,
+                    normalizedY = (map["y"] as? Number)?.toFloat() ?: 0f,
+                    normalizedPressure =
+                        (map["pressure"] as? Number)?.toFloat() ?: 0f,
+                    normalizedWidth =
+                        (map["width"] as? Number)?.toFloat() ?: 0f,
+                    normalizedHeight =
+                        (map["height"] as? Number)?.toFloat() ?: 0f,
+                    tip = map["tip"] as? Boolean ?: false,
+                    confidence = map["confidence"] as? Boolean ?: true,
+                )
+            }
+        return PtpTouchFrame(
+            scanTime = (call.argument<Number>("scanTime") ?: 0).toInt() and 0xffff,
+            buttonMask = (call.argument<Number>("buttonMask") ?: 0).toInt(),
+            contacts = contacts,
+        )
+    }
+
+    private fun mouseInputReport(
         protocol: Int,
         minimumSize: Int,
         dx: Int = 0,
@@ -634,7 +1240,7 @@ class BluetoothMousePlugin(
     ): ByteArray {
         val bootMode = protocol == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt()
         val normalLength = if (bootMode) 3 else 4
-        val length = maxOf(normalLength, minimumSize)
+        val length = max(normalLength, minimumSize)
         return ByteArray(length).also { report ->
             report[0] = buttons.toByte()
             report[1] = dx.toByte()
@@ -642,14 +1248,178 @@ class BluetoothMousePlugin(
         }
     }
 
-    private fun stopSessionInternal(emitIdle: Boolean) {
-        val shouldSendRelease = connectedDevice != null
-        if (shouldSendRelease) {
-            sendClickRelease()
+    private fun releaseCurrentInput(): Boolean {
+        val device = connectedDevice ?: return false
+        val hid = hidDevice ?: return false
+        val sent =
+            runCatching {
+                if (inputMode == PtpInputMode.PRECISION_TOUCHPAD) {
+                    hid.sendReport(
+                        device,
+                        PtpReportIds.TOUCHPAD,
+                        PrecisionTouchpadProtocol.encodeTouchFrame(
+                            PrecisionTouchpadProtocol.releaseFrame(
+                                latestContacts,
+                                latestScanTime,
+                            ),
+                            descriptorPlan.reportProfile ?: PtpReportProfile.FULL,
+                        ),
+                    )
+                } else {
+                    sendMouseReport(buttons = 0)
+                }
+            }.getOrDefault(false)
+        previousButtonPressed = false
+        return sent
+    }
+
+    private fun cancelTouches(): Boolean {
+        val sent = releaseCurrentInput()
+        if (inputMode == PtpInputMode.PRECISION_TOUCHPAD) {
+            touchFramesBlockedUntilEmpty = false
         }
+        return sent
+    }
+
+    private fun sendMouseReport(
+        dx: Int = 0,
+        dy: Int = 0,
+        buttons: Int = 0,
+    ): Boolean {
+        val device = connectedDevice ?: return false
+        val hid = hidDevice ?: return false
+        val bootMode = protocolMode == BluetoothHidDevice.PROTOCOL_BOOT_MODE.toInt()
+        return hid.sendReport(
+            device,
+            if (bootMode || descriptorPlan.kind == PtpDescriptorKind.MOUSE_FALLBACK) {
+                0
+            } else {
+                PtpReportIds.MOUSE
+            },
+            mouseInputReport(protocolMode, 0, dx, dy, buttons),
+        )
+    }
+
+    private fun resetHostNegotiatedState() {
+        inputMode = PtpInputMode.AWAITING_HOST
+        protocolMode = BluetoothHidDevice.PROTOCOL_REPORT_MODE.toInt()
+        surfaceReportingEnabled = true
+        buttonReportingEnabled = true
+        latencyMode = 0
+        buttonThresholdLevel = PrecisionTouchpadProtocol.DEFAULT_BUTTON_LEVEL
+        hapticIntensityLevel = PrecisionTouchpadProtocol.DEFAULT_HAPTIC_INTENSITY_LEVEL
+        latestContacts = emptyList()
+        latestScanTime = 0
+        previousButtonPressed = false
+        touchFramesBlockedUntilEmpty = true
+    }
+
+    private fun descriptorContainsMouseCollection(): Boolean =
+        descriptorPlan.kind != PtpDescriptorKind.COMPACT
+
+    private fun playDeviceButtonHaptic(pressed: Boolean) {
+        if (!supportsHaptics || hapticIntensityLevel <= 0) {
+            return
+        }
+        playHapticCommand(
+            HapticCommand(
+                waveform = if (pressed) HapticWaveform.PRESS else HapticWaveform.RELEASE,
+                intensityLevel = hapticIntensityLevel,
+                repeatCount = 0,
+                retriggerPeriodMs = 0,
+                cutoffTimeMs = 100,
+            ),
+        )
+    }
+
+    private fun playHapticCommand(command: HapticCommand) {
+        if (!supportsHaptics || command.waveform == HapticWaveform.NONE) {
+            return
+        }
+        val device = vibrator ?: return
+        if (command.waveform == HapticWaveform.STOP) {
+            device.cancel()
+            return
+        }
+        if (command.intensityLevel <= 0) {
+            return
+        }
+
+        val pulses =
+            when (command.waveform) {
+                HapticWaveform.GROW -> intArrayOf(12, 20)
+                HapticWaveform.SUCCESS -> intArrayOf(10, 14, 22)
+                HapticWaveform.ERROR -> intArrayOf(24, 18, 28)
+                else -> intArrayOf(command.waveform.durationMs)
+            }
+        val repeats = (command.repeatCount + 1).coerceIn(1, 6)
+        val timings = ArrayList<Long>(pulses.size * repeats * 2)
+        val amplitudes = ArrayList<Int>(pulses.size * repeats * 2)
+        repeat(repeats) {
+            pulses.forEachIndexed { index, pulse ->
+                if (index == 0) {
+                    timings.add(0L)
+                    amplitudes.add(0)
+                }
+                timings.add(pulse.toLong())
+                amplitudes.add(amplitudeForLevel(command.intensityLevel))
+                timings.add(
+                    if (index == pulses.lastIndex) {
+                        max(8, command.retriggerPeriodMs - pulse)
+                            .toLong()
+                    } else {
+                        8L
+                    },
+                )
+                amplitudes.add(0)
+            }
+        }
+        val totalDuration = timings.sum().coerceAtLeast(1L)
+        val cutoff =
+            command.cutoffTimeMs.takeIf { it > 0 }?.toLong() ?: totalDuration
+        val duration = minOf(totalDuration, cutoff)
+        if (device.hasAmplitudeControl()) {
+            device.vibrate(
+                VibrationEffect.createWaveform(
+                    timings.toLongArray(),
+                    amplitudes.toIntArray(),
+                    -1,
+                ),
+            )
+        } else {
+            device.vibrate(
+                VibrationEffect.createOneShot(
+                    duration,
+                    VibrationEffect.DEFAULT_AMPLITUDE,
+                ),
+            )
+        }
+        if (duration < totalDuration) {
+            mainHandler.postDelayed({ device.cancel() }, duration)
+        }
+    }
+
+    private fun amplitudeForLevel(level: Int): Int =
+        when (level.coerceIn(1, PrecisionTouchpadProtocol.MAX_HAPTIC_INTENSITY_LEVEL)) {
+            1 -> 64
+            2 -> 128
+            3 -> 192
+            else -> 255
+        }
+
+    private fun stopSessionInternal(
+        emitIdle: Boolean,
+        clearRequested: Boolean = true,
+    ) {
+        releaseCurrentInput()
         val wasRegistered = hidRegistered
         val registeredHidDevice = hidDevice
         sessionActive = false
+        if (clearRequested) {
+            discoverableUntilEpochMs = 0L
+            preferences.edit().putBoolean(SESSION_REQUESTED, false).apply()
+            preferences.edit().remove(DISCOVERABLE_UNTIL).apply()
+        }
         hidRegistered = false
         connectedDevice = null
         currentConnectionState = BluetoothProfile.STATE_DISCONNECTED
@@ -657,6 +1427,10 @@ class BluetoothMousePlugin(
         profileRequestPending = false
         discoveryRequestPending = false
         connectionAttemptId++
+        registrationRecoveryAttempts = 0
+        pendingReconnectAfterRegistration = false
+        descriptorPlan = createDescriptorPlan()
+        resetHostNegotiatedState()
         if (wasRegistered) {
             runCatching { registeredHidDevice?.unregisterApp() }
         }
@@ -664,15 +1438,7 @@ class BluetoothMousePlugin(
         closeCurrentProfileProxy()
         clearKeepScreenOn()
         if (emitIdle) {
-            publishState("idle", message = "鼠标模式已停止。")
-        }
-    }
-
-    private fun sendClickRelease() {
-        val device = connectedDevice ?: return
-        val hid = hidDevice ?: return
-        runCatching {
-            hid.sendReport(device, 0, inputReport(protocolMode, 0, buttons = 0))
+            publishState("idle", message = "触摸板模式已停止。")
         }
     }
 
@@ -691,6 +1457,17 @@ class BluetoothMousePlugin(
     private fun rememberHost(device: BluetoothDevice) {
         activeHost = device
         preferences.edit().putString(LAST_HOST_ADDRESS, device.address).apply()
+    }
+
+    private fun knownBondedHost(): BluetoothDevice? {
+        activeHost
+            ?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
+            ?.let { return it }
+        val address = preferences.getString(LAST_HOST_ADDRESS, null) ?: return null
+        return runCatching { bluetoothAdapter?.getRemoteDevice(address) }
+            .getOrNull()
+            ?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }
+            ?.also { activeHost = it }
     }
 
     private fun deviceName(device: BluetoothDevice): String? {
@@ -771,6 +1548,23 @@ class BluetoothMousePlugin(
             ?.takeIf { it.isNotBlank() }
     }
 
+    private fun panelDimensionsMm(): Pair<Float, Float> {
+        val metrics = activity.resources.displayMetrics
+        val widthMm =
+            if (metrics.xdpi > 0f) {
+                metrics.widthPixels / metrics.xdpi * 25.4f
+            } else {
+                75f
+            }
+        val heightMm =
+            if (metrics.ydpi > 0f) {
+                metrics.heightPixels / metrics.ydpi * 25.4f
+            } else {
+                160f
+            }
+        return widthMm to heightMm
+    }
+
     private fun keepScreenOn() {
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
@@ -790,6 +1584,14 @@ class BluetoothMousePlugin(
 
     private fun fail(code: String, message: String) {
         publishState("error", errorCode = code, message = message)
+    }
+
+    private fun publishConnectedState(message: String? = null) {
+        publishState(
+            "connected",
+            hostName = connectedDevice?.let(::deviceName),
+            message = message,
+        )
     }
 
     private fun publishState(
@@ -827,7 +1629,19 @@ class BluetoothMousePlugin(
             "errorCode" to errorCode,
             "message" to message,
             "discoverableUntilEpochMs" to discoverableUntilEpochMs,
+            "inputMode" to inputMode.wireValue,
+            "maxContacts" to descriptorPlan.maxContacts.coerceAtLeast(1),
+            "supportsHaptics" to supportsHaptics,
+            "buttonPressThreshold" to
+                PrecisionTouchpadProtocol.buttonThresholdForLevel(
+                    buttonThresholdLevel,
+                ),
+            "hapticIntensityLevel" to hapticIntensityLevel,
         )
+
+    private fun ByteArray.toHex(limit: Int = 64): String =
+        take(limit).joinToString(separator = "") { "%02x".format(it.toInt() and 0xff) } +
+            if (size > limit) "...(${size} bytes)" else ""
 
     @Suppress("DEPRECATION")
     private fun bluetoothDeviceFrom(intent: Intent): BluetoothDevice? =

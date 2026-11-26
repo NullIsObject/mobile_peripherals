@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'hid_session_state.dart';
+import 'touch_frame.dart';
 
 abstract interface class MouseHidService {
   HidSessionState get initialState;
@@ -14,11 +15,19 @@ abstract interface class MouseHidService {
 
   Future<void> retryConnection();
 
+  Future<void> ensureSession();
+
+  Future<void> resetKnownHostPairing();
+
   Future<bool> sendMove(int dx, int dy);
 
   Future<bool> sendClick();
 
   Future<bool> sendRightClick();
+
+  Future<bool> sendTouchFrame(TouchFrame frame);
+
+  Future<bool> cancelTouches();
 
   Future<void> stopSession();
 
@@ -62,7 +71,7 @@ class AndroidMouseHidService implements MouseHidService {
       yield HidSessionState(
         phase: HidSessionPhase.error,
         errorCode: 'EVENT_STREAM_FAILED',
-        message: '无法读取蓝牙鼠标状态：$error',
+        message: '无法读取蓝牙触摸板状态：$error',
       );
     }
   }
@@ -83,6 +92,16 @@ class AndroidMouseHidService implements MouseHidService {
   }
 
   @override
+  Future<void> ensureSession() async {
+    await _methodChannel.invokeMethod<void>('ensureSession');
+  }
+
+  @override
+  Future<void> resetKnownHostPairing() async {
+    await _methodChannel.invokeMethod<void>('resetPairing');
+  }
+
+  @override
   Future<bool> sendMove(int dx, int dy) async {
     return await _methodChannel.invokeMethod<bool>('sendMove', <String, int>{
           'dx': dx,
@@ -99,6 +118,20 @@ class AndroidMouseHidService implements MouseHidService {
   @override
   Future<bool> sendRightClick() async {
     return await _methodChannel.invokeMethod<bool>('sendRightClick') ?? false;
+  }
+
+  @override
+  Future<bool> sendTouchFrame(TouchFrame frame) async {
+    return await _methodChannel.invokeMethod<bool>(
+          'sendTouchFrame',
+          frame.toMap(),
+        ) ??
+        false;
+  }
+
+  @override
+  Future<bool> cancelTouches() async {
+    return await _methodChannel.invokeMethod<bool>('cancelTouches') ?? false;
   }
 
   @override
@@ -136,6 +169,12 @@ class UnsupportedMouseHidService implements MouseHidService {
   Future<void> retryConnection() async {}
 
   @override
+  Future<void> ensureSession() async {}
+
+  @override
+  Future<void> resetKnownHostPairing() async {}
+
+  @override
   Future<bool> sendMove(int dx, int dy) async => false;
 
   @override
@@ -143,6 +182,12 @@ class UnsupportedMouseHidService implements MouseHidService {
 
   @override
   Future<bool> sendRightClick() async => false;
+
+  @override
+  Future<bool> sendTouchFrame(TouchFrame frame) async => false;
+
+  @override
+  Future<bool> cancelTouches() async => false;
 
   @override
   Future<void> stopSession() async {}
