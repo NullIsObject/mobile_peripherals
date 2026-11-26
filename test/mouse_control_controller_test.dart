@@ -4,10 +4,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_peripherals/hid/hid_session_state.dart';
 import 'package:mobile_peripherals/hid/mouse_control_controller.dart';
 import 'package:mobile_peripherals/hid/mouse_hid_service.dart';
+import 'package:mobile_peripherals/hid/touch_frame.dart';
 
 const _connected = HidSessionState(
   phase: HidSessionPhase.connected,
   hostName: 'Test PC',
+  inputMode: HidInputMode.mouseFallback,
 );
 
 void main() {
@@ -133,6 +135,12 @@ class _FakeService implements MouseHidService {
   Future<bool> sendRightClick() async => true;
 
   @override
+  Future<bool> sendTouchFrame(TouchFrame frame) async => true;
+
+  @override
+  Future<bool> cancelTouches() async => true;
+
+  @override
   Future<void> startSession() async {}
 
   @override
@@ -140,6 +148,12 @@ class _FakeService implements MouseHidService {
 
   @override
   Future<void> retryConnection() async {}
+
+  @override
+  Future<void> resetKnownHostPairing() async {}
+
+  @override
+  Future<void> ensureSession() async {}
 
   @override
   Future<void> stopSession() async {}

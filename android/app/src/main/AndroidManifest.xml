@@ -9,11 +9,12 @@
     <uses-permission
         android:name="android.permission.BLUETOOTH_ADMIN"
         android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
 
     <application
-        android:label="手机鼠标"
+        android:label="手机触摸板"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

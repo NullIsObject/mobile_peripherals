@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_peripherals/hid/hid_session_state.dart';
 import 'package:mobile_peripherals/hid/mouse_hid_service.dart';
+import 'package:mobile_peripherals/hid/touch_frame.dart';
 import 'package:mobile_peripherals/main.dart';
 
 void main() {
@@ -87,7 +88,7 @@ void main() {
     expect(touchSurface, findsOneWidget);
     expect(tester.getSize(touchSurface), viewportSize);
     expect(find.byIcon(Icons.close_rounded), findsOneWidget);
-    expect(find.byTooltip('退出鼠标操作'), findsOneWidget);
+    expect(find.byTooltip('退出触摸板操作'), findsOneWidget);
     expect(find.text('正在控制'), findsNothing);
     expect(find.text('拖动移动光标'), findsNothing);
     expect(find.text('轻触发送左键单击'), findsNothing);
@@ -96,12 +97,12 @@ void main() {
     await tester.tap(find.byKey(const Key('exit-control-panel')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('enter-control-panel')), findsOneWidget);
-    expect(find.text('鼠标已连接'), findsOneWidget);
+    expect(find.text('鼠标兼容模式'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('enter-control-panel')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('touch-surface')), findsOneWidget);
-    expect(find.text('鼠标已连接'), findsNothing);
+    expect(find.text('鼠标兼容模式'), findsOneWidget);
     await _disposeApp(tester);
   });
 
@@ -261,6 +262,264 @@ void main() {
     await _disposeApp(tester);
   });
 
+  testWidgets('precision touchpad sends raw contact tip down and up frames', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(_precisionTouchpadState);
+
+    await _pumpApp(tester, service);
+    await tester.pumpAndSettle();
+    final trackpad = find.byKey(const Key('touch-surface'));
+    final center = tester.getCenter(trackpad);
+    final touch = await tester.createGesture(
+      pointer: 11,
+      kind: PointerDeviceKind.touch,
+    );
+
+    await touch.down(center - const Offset(20, 10));
+    await tester.pump(const Duration(milliseconds: 9));
+    expect(service.touchFrames, isNotEmpty);
+    expect(service.touchFrames.last.contacts, hasLength(1));
+    expect(service.touchFrames.last.contacts.single.tip, isTrue);
+    expect(service.touchFrames.last.buttonMask, 0);
+
+    await touch.moveTo(center + const Offset(30, 20));
+    await tester.pump(const Duration(milliseconds: 9));
+    expect(service.touchFrames.last.contacts.single.x, greaterThan(0.5));
+
+    await touch.up();
+    await tester.pump(const Duration(milliseconds: 9));
+    expect(service.touchFrames.last.contacts.single.tip, isFalse);
+    expect(service.touchFrames.last.contacts.single.pressure, 0);
+    expect(service.moves, isEmpty);
+    expect(service.clickCalls, 0);
+    expect(find.text('Windows 精确式触摸板'), findsOneWidget);
+    await _disposeApp(tester);
+  });
+
+  testWidgets('precision touchpad restarts scan time for each new gesture', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(_precisionTouchpadState);
+
+    await _pumpApp(tester, service);
+    await tester.pumpAndSettle();
+    final trackpad = find.byKey(const Key('touch-surface'));
+    final center = tester.getCenter(trackpad);
+    final first = await tester.createGesture(
+      pointer: 12,
+      kind: PointerDeviceKind.touch,
+    );
+
+    await first.down(center);
+    await tester.pump(const Duration(milliseconds: 9));
+    final firstScanTime = service.touchFrames.last.scanTime;
+    expect(firstScanTime, lessThan(1000));
+    await first.up();
+    await tester.pump(const Duration(milliseconds: 9));
+
+    await tester.pump(const Duration(seconds: 2));
+    final second = await tester.createGesture(
+      pointer: 13,
+      kind: PointerDeviceKind.touch,
+    );
+    await second.down(center);
+    await tester.pump(const Duration(milliseconds: 9));
+    final secondScanTime = service.touchFrames.last.scanTime;
+
+    expect(secondScanTime, lessThan(1000));
+    await second.up();
+    await tester.pump(const Duration(milliseconds: 9));
+    await _disposeApp(tester);
+  });
+
+  testWidgets('precision touchpad caps concurrent contacts by host capability', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(_precisionTouchpadState);
+
+    await _pumpApp(tester, service);
+    await tester.pumpAndSettle();
+    final trackpad = find.byKey(const Key('touch-surface'));
+    final center = tester.getCenter(trackpad);
+    final gestures = <TestGesture>[];
+    for (var index = 0; index < 6; index++) {
+      final gesture = await tester.createGesture(
+        pointer: 20 + index,
+        kind: PointerDeviceKind.touch,
+      );
+      gestures.add(gesture);
+      await gesture.down(center + Offset(index * 8 - 20, 0));
+    }
+    await tester.pump(const Duration(milliseconds: 9));
+
+    expect(service.touchFrames, isNotEmpty);
+    expect(service.touchFrames.last.contacts, hasLength(4));
+    expect(
+      service.touchFrames.last.contacts.map((contact) => contact.id).toSet(),
+      <int>{0, 1, 2, 3},
+    );
+
+    for (final gesture in gestures) {
+      await gesture.up();
+    }
+    await tester.pump(const Duration(milliseconds: 9));
+    await _disposeApp(tester);
+  });
+
+  testWidgets('precision touchpad cancel releases every active contact', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(_precisionTouchpadState);
+
+    await _pumpApp(tester, service);
+    await tester.pumpAndSettle();
+    final trackpad = find.byKey(const Key('touch-surface'));
+    final center = tester.getCenter(trackpad);
+    final first = await tester.createGesture(
+      pointer: 31,
+      kind: PointerDeviceKind.touch,
+    );
+    final second = await tester.createGesture(
+      pointer: 32,
+      kind: PointerDeviceKind.touch,
+    );
+
+    await first.down(center - const Offset(20, 0));
+    await second.down(center + const Offset(20, 0));
+    await tester.pump(const Duration(milliseconds: 9));
+    await first.cancel();
+    await second.cancel();
+    await tester.pump(const Duration(milliseconds: 9));
+
+    expect(service.touchFrames.last.contacts, hasLength(2));
+    expect(
+      service.touchFrames.last.contacts.every((contact) => !contact.tip),
+      isTrue,
+    );
+    expect(service.clickCalls, 0);
+    await _disposeApp(tester);
+  });
+
+  testWidgets(
+    'rotation releases contacts and subsequent input uses new bounds',
+    (tester) async {
+      final service = FakeMouseHidService(_precisionTouchpadState);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      await _pumpApp(tester, service);
+      await tester.pumpAndSettle();
+      final trackpad = find.byKey(const Key('touch-surface'));
+      final center = tester.getCenter(trackpad);
+      final first = await tester.createGesture(
+        pointer: 35,
+        kind: PointerDeviceKind.touch,
+      );
+      await first.down(center);
+      await tester.pump(const Duration(milliseconds: 9));
+
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(600, 1000);
+      tester.binding.handleMetricsChanged();
+      await tester.pump(const Duration(milliseconds: 9));
+
+      expect(service.touchFrames.last.contacts, hasLength(1));
+      expect(service.touchFrames.last.contacts.single.tip, isFalse);
+      await first.up();
+      await _disposeApp(tester);
+    },
+  );
+
+  testWidgets('host mode switch clears contacts before raw PTP input', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(_connectedState);
+
+    await _pumpApp(tester, service);
+    await tester.pumpAndSettle();
+    expect(find.text('鼠标兼容模式'), findsOneWidget);
+
+    service.emit(_precisionTouchpadState);
+    await tester.pump();
+    expect(find.text('Windows 精确式触摸板'), findsOneWidget);
+    expect(service.cancelCalls, greaterThanOrEqualTo(1));
+
+    final trackpad = find.byKey(const Key('touch-surface'));
+    final center = tester.getCenter(trackpad);
+    final touch = await tester.createGesture(
+      pointer: 41,
+      kind: PointerDeviceKind.touch,
+    );
+    await touch.down(center);
+    await tester.pump(const Duration(milliseconds: 9));
+    await touch.up();
+    await tester.pump(const Duration(milliseconds: 9));
+
+    expect(service.touchFrames, isNotEmpty);
+    expect(service.clickCalls, 0);
+    await _disposeApp(tester);
+  });
+
+  testWidgets('awaiting host never sends an undeclared mouse report', (
+    tester,
+  ) async {
+    const awaitingHostState = HidSessionState(
+      phase: HidSessionPhase.connected,
+      hostName: 'Office PC',
+      inputMode: HidInputMode.awaitingHost,
+    );
+    final service = FakeMouseHidService(awaitingHostState);
+
+    await _pumpApp(tester, service);
+    await tester.pumpAndSettle();
+    final trackpad = find.byKey(const Key('touch-surface'));
+    final center = tester.getCenter(trackpad);
+    final drag = await tester.startGesture(
+      center,
+      pointer: 14,
+      kind: PointerDeviceKind.touch,
+    );
+
+    await drag.moveBy(const Offset(80, 0));
+    await tester.pump(const Duration(milliseconds: 16));
+    await drag.moveBy(const Offset(30, 15));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(service.moves, isEmpty);
+
+    service.emit(_precisionTouchpadState);
+    await tester.pump();
+    await drag.moveBy(const Offset(30, 15));
+    await tester.pump(const Duration(milliseconds: 20));
+
+    expect(service.moves, isEmpty);
+    await drag.up();
+    await _disposeApp(tester);
+  });
+
+  testWidgets('repair-required state exposes confirmed pairing reset', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(
+      const HidSessionState(
+        phase: HidSessionPhase.repairRequired,
+        hostName: 'Office PC',
+        errorCode: 'PTP_HANDSHAKE_TIMEOUT',
+        message: '电脑缓存了旧版触摸板描述符。',
+      ),
+    );
+
+    await _pumpApp(tester, service);
+    expect(find.text('需要重新配对'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('reset-pairing-button')));
+    await tester.pump();
+
+    expect(service.resetPairingCalls, 1);
+    await _disposeApp(tester);
+  });
+
   testWidgets('Android service sends a right click over the method channel', (
     tester,
   ) async {
@@ -278,6 +537,53 @@ void main() {
 
     expect(sent, isTrue);
     expect(capturedCall?.method, 'sendRightClick');
+  });
+
+  testWidgets('Android service sends raw touch frame fields', (tester) async {
+    const channel = MethodChannel('mobile_peripherals/hid');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    MethodCall? capturedCall;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      capturedCall = call;
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final sent = await AndroidMouseHidService().sendTouchFrame(
+      const TouchFrame(
+        scanTime: 1234,
+        buttonMask: 1,
+        contacts: <TouchContact>[
+          TouchContact(id: 2, x: 0.25, y: 0.75, pressure: 0.7),
+        ],
+      ),
+    );
+
+    expect(sent, isTrue);
+    expect(capturedCall?.method, 'sendTouchFrame');
+    final arguments = capturedCall!.arguments as Map<Object?, Object?>;
+    expect(arguments['scanTime'], 1234);
+    expect(arguments['buttonMask'], 1);
+    expect((arguments['contacts'] as List).single['id'], 2);
+  });
+
+  testWidgets('Android service resets only the known host pairing', (
+    tester,
+  ) async {
+    const channel = MethodChannel('mobile_peripherals/hid');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    MethodCall? capturedCall;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      capturedCall = call;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await AndroidMouseHidService().resetKnownHostPairing();
+
+    expect(capturedCall?.method, 'resetPairing');
   });
 
   testWidgets('error state can retry the host connection', (tester) async {
@@ -298,15 +604,57 @@ void main() {
     await _disposeApp(tester);
   });
 
-  testWidgets('leaving the foreground stops an active session', (tester) async {
+  testWidgets('leaving the foreground allows pairing before a delayed stop', (tester) async {
     final service = FakeMouseHidService(_connectedState);
 
     await _pumpApp(tester, service);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await tester.pump();
 
+    expect(service.stopCalls, 0);
+    await tester.pump(const Duration(seconds: 180));
     expect(service.stopCalls, 1);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _disposeApp(tester);
+  });
+
+  testWidgets('resuming a disconnected session restores the HID service', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(
+      const HidSessionState(
+        phase: HidSessionPhase.error,
+        hostName: 'Office PC',
+        errorCode: 'HOST_DISCONNECTED',
+        message: '电脑已断开连接，可以重试。',
+      ),
+    );
+
+    await _pumpApp(tester, service);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+
+    expect(service.ensureSessionCalls, 1);
+    await _disposeApp(tester);
+  });
+
+  testWidgets('resuming a discoverable session does not request discovery again', (
+    tester,
+  ) async {
+    final service = FakeMouseHidService(
+      const HidSessionState(
+        phase: HidSessionPhase.discoverable,
+        message: '请在电脑的蓝牙设置中搜索并配对此手机。',
+      ),
+    );
+
+    await _pumpApp(tester, service);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+
+    expect(service.ensureSessionCalls, 0);
     await _disposeApp(tester);
   });
 }
@@ -314,6 +662,16 @@ void main() {
 const _connectedState = HidSessionState(
   phase: HidSessionPhase.connected,
   hostName: 'Office PC',
+  inputMode: HidInputMode.mouseFallback,
+);
+
+const _precisionTouchpadState = HidSessionState(
+  phase: HidSessionPhase.connected,
+  hostName: 'Windows PC',
+  inputMode: HidInputMode.precisionTouchpad,
+  maxContacts: 4,
+  supportsHaptics: false,
+  buttonPressThreshold: 0.65,
 );
 
 Future<void> _pumpApp(WidgetTester tester, FakeMouseHidService service) async {
@@ -333,14 +691,18 @@ class FakeMouseHidService implements MouseHidService {
   final StreamController<HidSessionState> _states =
       StreamController<HidSessionState>.broadcast(sync: true);
   final List<({int dx, int dy})> moves = [];
+  final List<TouchFrame> touchFrames = [];
 
   int startCalls = 0;
   int retryCalls = 0;
+  int ensureSessionCalls = 0;
   int clickCalls = 0;
   int rightClickCalls = 0;
   int stopCalls = 0;
   int openSettingsCalls = 0;
   int discoverCalls = 0;
+  int cancelCalls = 0;
+  int resetPairingCalls = 0;
 
   @override
   HidSessionState get initialState => initial;
@@ -364,6 +726,16 @@ class FakeMouseHidService implements MouseHidService {
   }
 
   @override
+  Future<void> ensureSession() async {
+    ensureSessionCalls++;
+  }
+
+  @override
+  Future<void> resetKnownHostPairing() async {
+    resetPairingCalls++;
+  }
+
+  @override
   Future<bool> sendMove(int dx, int dy) async {
     moves.add((dx: dx, dy: dy));
     return true;
@@ -382,6 +754,18 @@ class FakeMouseHidService implements MouseHidService {
   }
 
   @override
+  Future<bool> sendTouchFrame(TouchFrame frame) async {
+    touchFrames.add(frame);
+    return true;
+  }
+
+  @override
+  Future<bool> cancelTouches() async {
+    cancelCalls++;
+    return true;
+  }
+
+  @override
   Future<void> stopSession() async {
     stopCalls++;
   }
@@ -394,5 +778,9 @@ class FakeMouseHidService implements MouseHidService {
   @override
   Future<void> dispose() async {
     await _states.close();
+  }
+
+  void emit(HidSessionState state) {
+    _states.add(state);
   }
 }

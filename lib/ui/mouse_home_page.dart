@@ -112,6 +112,7 @@ class _MouseHomePageState extends State<MouseHomePage>
                 onStart: _controller.startSession,
                 onDiscover: _controller.requestDiscoverable,
                 onRetry: _controller.retryConnection,
+                onResetPairing: _controller.resetKnownHostPairing,
                 onOpenControls: _openControlPanel,
                 onStop: _controller.stopSession,
                 onOpenSettings: _controller.openAppSettings,
@@ -151,7 +152,11 @@ class _Header extends StatelessWidget {
             color: Theme.of(context).colorScheme.primary,
             borderRadius: BorderRadius.circular(15),
           ),
-          child: const Icon(Icons.mouse_rounded, color: Colors.white, size: 27),
+          child: const Icon(
+            Icons.touch_app_rounded,
+            color: Colors.white,
+            size: 27,
+          ),
         ),
         const SizedBox(width: 14),
         const Expanded(
@@ -159,12 +164,12 @@ class _Header extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '手机鼠标',
+                '手机触摸板',
                 style: TextStyle(fontSize: 25, fontWeight: FontWeight.w700),
               ),
               SizedBox(height: 2),
               Text(
-                '把触屏变成电脑的蓝牙触控板',
+                'Windows 精确式触摸板',
                 style: TextStyle(color: Color(0xFF5B6964), fontSize: 13),
               ),
             ],
@@ -229,6 +234,7 @@ class _StatusCard extends StatelessWidget {
     required this.onStart,
     required this.onDiscover,
     required this.onRetry,
+    required this.onResetPairing,
     required this.onOpenControls,
     required this.onStop,
     required this.onOpenSettings,
@@ -239,6 +245,7 @@ class _StatusCard extends StatelessWidget {
   final VoidCallback onStart;
   final VoidCallback onDiscover;
   final VoidCallback onRetry;
+  final VoidCallback onResetPairing;
   final VoidCallback onOpenControls;
   final VoidCallback onStop;
   final VoidCallback onOpenSettings;
@@ -335,7 +342,7 @@ class _StatusCard extends StatelessWidget {
             key: const Key('start-button'),
             onPressed: onStart,
             icon: const Icon(Icons.bluetooth_searching_rounded),
-            label: const Text('启动鼠标模式'),
+            label: const Text('启动触摸板模式'),
           ),
         ];
       case HidSessionPhase.bluetoothOff:
@@ -389,7 +396,7 @@ class _StatusCard extends StatelessWidget {
             key: const Key('enter-control-panel'),
             onPressed: onOpenControls,
             icon: const Icon(Icons.touch_app_rounded),
-            label: const Text('进入鼠标操作'),
+            label: Text(state.isPrecisionTouchpad ? '进入触摸板操作' : '进入鼠标操作'),
           ),
           const SizedBox(height: 8),
           OutlinedButton.icon(
@@ -397,6 +404,17 @@ class _StatusCard extends StatelessWidget {
             icon: const Icon(Icons.link_off_rounded),
             label: const Text('断开连接'),
           ),
+        ];
+      case HidSessionPhase.repairRequired:
+        return [
+          FilledButton.icon(
+            key: const Key('reset-pairing-button'),
+            onPressed: onResetPairing,
+            icon: const Icon(Icons.bluetooth_connected_rounded),
+            label: const Text('解除旧配对并重新配对'),
+          ),
+          const SizedBox(height: 8),
+          TextButton(onPressed: onStop, child: const Text('停止触摸板模式')),
         ];
       case HidSessionPhase.error:
         return [
@@ -407,7 +425,7 @@ class _StatusCard extends StatelessWidget {
             label: const Text('重试连接'),
           ),
           const SizedBox(height: 8),
-          TextButton(onPressed: onStop, child: const Text('停止鼠标模式')),
+          TextButton(onPressed: onStop, child: const Text('停止触摸板模式')),
         ];
     }
   }
@@ -417,14 +435,14 @@ class _StatusCard extends StatelessWidget {
       case HidSessionPhase.unsupported:
         return _StatusPresentation(
           title: '当前平台不支持',
-          description: state.message ?? 'Android 9 或更高版本才支持系统级蓝牙 HID 鼠标。',
+          description: state.message ?? 'Android 9 或更高版本才支持系统级蓝牙 HID 触摸板。',
           icon: Icons.phonelink_erase_rounded,
           color: const Color(0xFF6B7280),
         );
       case HidSessionPhase.idle:
         return const _StatusPresentation(
           title: '准备就绪',
-          description: '启动后，手机会向附近的电脑广播为蓝牙鼠标。',
+          description: '启动后，手机会广播为 Windows 精确式触摸板。',
           icon: Icons.bluetooth_rounded,
           color: Color(0xFF126B5B),
         );
@@ -438,13 +456,13 @@ class _StatusCard extends StatelessWidget {
       case HidSessionPhase.permissionDenied:
         return const _StatusPresentation(
           title: '需要蓝牙权限',
-          description: '连接电脑和发送鼠标报告需要“附近设备”权限。',
+          description: '连接电脑和发送 HID 触摸报告需要“附近设备”权限。',
           icon: Icons.admin_panel_settings_outlined,
           color: Color(0xFFB15C16),
         );
       case HidSessionPhase.registering:
         return const _StatusPresentation(
-          title: '正在启动鼠标模式',
+          title: '正在启动触摸板模式',
           description: '正在注册蓝牙 HID 服务，请稍候。',
           icon: Icons.settings_bluetooth_rounded,
           color: Color(0xFF126B5B),
@@ -459,16 +477,43 @@ class _StatusCard extends StatelessWidget {
       case HidSessionPhase.connecting:
         return const _StatusPresentation(
           title: '正在连接电脑',
-          description: '手机已经配对，正在建立鼠标 HID 连接。',
+          description: '手机已经配对，正在建立 HID 触摸板连接。',
           icon: Icons.sync_rounded,
           color: Color(0xFF126B5B),
         );
       case HidSessionPhase.connected:
+        if (state.isPrecisionTouchpad) {
+          return _StatusPresentation(
+            title: 'Windows 精确式触摸板已连接',
+            description:
+                'Windows 原生点击、拖拽、滚动、缩放和三指手势已启用。'
+                '可在“蓝牙和设备 > 触摸板”中调整灵敏度和方向。',
+            icon: Icons.touch_app_rounded,
+            color: const Color(0xFF149665),
+          );
+        }
+        if (state.inputMode == HidInputMode.awaitingHost) {
+          return const _StatusPresentation(
+            title: '正在等待电脑启用触摸板',
+            description: 'Windows 尚未发送精确式触摸板配置请求，请稍候或重新配对。',
+            icon: Icons.sync_rounded,
+            color: Color(0xFF126B5B),
+          );
+        }
         return const _StatusPresentation(
-          title: '鼠标已连接',
-          description: '连接保持中。点击“进入鼠标操作”打开全屏触控板。',
+          title: '鼠标兼容模式',
+          description:
+              '电脑未启用 Windows 精确式触摸板，当前使用兼容鼠标报告。'
+              'Windows 后续仍可切换，无需重新连接。',
           icon: Icons.mouse_rounded,
-          color: Color(0xFF149665),
+          color: Color(0xFFB15C16),
+        );
+      case HidSessionPhase.repairRequired:
+        return _StatusPresentation(
+          title: '需要重新配对',
+          description: state.message ?? '电脑缓存了旧版 HID 描述符，请解除旧配对后重新添加设备。',
+          icon: Icons.bluetooth_connected_rounded,
+          color: const Color(0xFFB15C16),
         );
       case HidSessionPhase.error:
         return _StatusPresentation(
@@ -630,13 +675,13 @@ class _UsageGuide extends StatelessWidget {
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
           ),
           SizedBox(height: 12),
-          _GuideStep(number: '1', text: '启动鼠标模式，并允许手机在 120 秒内可被发现。'),
+          _GuideStep(number: '1', text: '启动触摸板模式，并允许手机在 120 秒内可被发现。'),
           SizedBox(height: 10),
           _GuideStep(number: '2', text: '在 Windows 10/11 的“蓝牙和其他设备”中添加设备。'),
           SizedBox(height: 10),
-          _GuideStep(number: '3', text: '选择你的手机并配对，连接成功后即可使用触控板。'),
+          _GuideStep(number: '3', text: '选择你的手机并配对，Windows 会自动切换到精确式触摸板模式。'),
           SizedBox(height: 10),
-          _GuideStep(number: '!', text: '控制期间请保持 App 在前台；离开前台时鼠标会自动断开。'),
+          _GuideStep(number: '!', text: '控制期间请保持 App 在前台；配对时可短暂离开，超过 180 秒会自动断开。'),
         ],
       ),
     );

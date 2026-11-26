@@ -18,6 +18,7 @@ import 'package:flutter/scheduler.dart';
 import '../hid/hid_session_state.dart';
 import '../hid/mouse_control_controller.dart';
 import '../hid/mouse_hid_service.dart';
+import '../hid/touch_frame.dart';
 
 const int _runSeconds = 6;
 
@@ -133,6 +134,7 @@ class _DiagService implements MouseHidService {
   static const _connected = HidSessionState(
     phase: HidSessionPhase.connected,
     hostName: 'DIAG-HOST',
+    inputMode: HidInputMode.mouseFallback,
   );
 
   @override
@@ -154,6 +156,12 @@ class _DiagService implements MouseHidService {
   Future<bool> sendRightClick() async => true;
 
   @override
+  Future<bool> sendTouchFrame(TouchFrame frame) async => true;
+
+  @override
+  Future<bool> cancelTouches() async => true;
+
+  @override
   Future<void> startSession() async {}
 
   @override
@@ -161,6 +169,12 @@ class _DiagService implements MouseHidService {
 
   @override
   Future<void> retryConnection() async {}
+
+  @override
+  Future<void> resetKnownHostPairing() async {}
+
+  @override
+  Future<void> ensureSession() async {}
 
   @override
   Future<void> stopSession() async {}
